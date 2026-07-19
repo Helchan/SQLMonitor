@@ -16,6 +16,7 @@ import threading
 import time
 import tkinter as tk
 import webbrowser
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -23,7 +24,7 @@ from tkinter import filedialog, messagebox
 
 
 APP_TITLE = "SQL Monitor"
-APP_VERSION = "v1.0.16"
+APP_VERSION = "v1.0.17"
 APP_BRAND = "菜鸟驿站出品"
 THEME_TOGGLE_TEXT = "切换主题"
 LATEST_VERSION_TEXT = "获取最新版本"
@@ -32,9 +33,19 @@ CONFIG_FILE = Path.home() / ".sql_monitor_config.json"
 DEFAULT_GEOMETRY = "1120x760"
 DEFAULT_MAX_LOG_COUNT = "1000"
 POLL_MS = 40
+ACTIVE_POLL_MS = 1
 TAIL_SLEEP_SECONDS = 0.05
-LINE_QUEUE_SIZE = 10000
-EVENT_QUEUE_SIZE = 10000
+LINE_QUEUE_SIZE = 2048
+EVENT_QUEUE_SIZE = 2048
+QUEUE_PUT_TIMEOUT_SECONDS = 0.05
+UI_DRAIN_BUDGET_SECONDS = 0.006
+UI_BATCH_MAX_EVENTS = 512
+UI_BATCH_MAX_CHARS = 256 * 1024
+MAX_TEXT_LINE_CHARS = 1024
+SEARCH_BATCH_LINES = 256
+SEARCH_BATCH_MAX_MATCHES = 512
+SEARCH_HIGHLIGHT_LIMIT = 10_000
+SEARCH_REFRESH_DELAY_MS = 100
 SCROLL_BOTTOM_THRESHOLD = 0.999
 STATUS_ANIMATION_MS = 120
 STATUS_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
@@ -189,6 +200,145 @@ class PendingSql:
 
     def ordered_params(self) -> list[Param]:
         return [self.params[index] for index in sorted(self.params)]
+
+
+@dataclass(frozen=True)
+class TextSegment:
+    text: str
+    tags: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RenderedRecord:
+    segments: tuple[TextSegment, ...]
+    line_span: int
+
+
+@dataclass(frozen=True)
+class ConsoleRenderBatch:
+    segments: tuple[TextSegment, ...]
+    trim_existing_records: int
+    trim_existing_lines: int
+    displayed_records: int
+    displayed_lines: int
+
+
+class ConsoleOutputBuffer:
+    """Track record boundaries so trimming never scans the Tk document."""
+
+    def __init__(self) -> None:
+        self.total_records = 0
+        self.displayed_records = 0
+        self.displayed_lines = 0
+        self.line_spans: deque[int] = deque()
+
+    def prepare(self, events: list[tuple[str, str]], limit: int, renderer) -> ConsoleRenderBatch:
+        if not events:
+            return ConsoleRenderBatch((), 0, 0, self.displayed_records, self.displayed_lines)
+
+        limit = max(1, limit)
+        incoming_count = len(events)
+        self.total_records += incoming_count
+        overflow = max(0, self.displayed_records + incoming_count - limit)
+        trim_existing = min(self.displayed_records, overflow)
+        trim_existing_lines = sum(self.line_spans.popleft() for _index in range(trim_existing))
+        self.displayed_lines -= trim_existing_lines
+        skip_incoming = overflow - trim_existing
+
+        segments: list[TextSegment] = []
+        for event in events[skip_incoming:]:
+            rendered = renderer(event)
+            segments.extend(rendered.segments)
+            self.line_spans.append(rendered.line_span)
+            self.displayed_lines += rendered.line_span
+
+        self.displayed_records = len(self.line_spans)
+        return ConsoleRenderBatch(
+            tuple(segments),
+            trim_existing,
+            trim_existing_lines,
+            self.displayed_records,
+            self.displayed_lines,
+        )
+
+    def reset(self) -> None:
+        self.total_records = 0
+        self.displayed_records = 0
+        self.displayed_lines = 0
+        self.line_spans.clear()
+
+    def trim_to_limit(self, limit: int) -> tuple[int, int]:
+        trim_records = max(0, self.displayed_records - max(1, limit))
+        trim_lines = sum(self.line_spans.popleft() for _index in range(trim_records))
+        self.displayed_records = len(self.line_spans)
+        self.displayed_lines -= trim_lines
+        return trim_records, trim_lines
+
+    @property
+    def first_record_line_span(self) -> int:
+        return self.line_spans[0] if self.line_spans else 0
+
+    @property
+    def last_record_line_span(self) -> int:
+        return self.line_spans[-1] if self.line_spans else 0
+
+
+class BoundedTextBuilder:
+    """Split pathological Tk logical lines while retaining syntax tags."""
+
+    def __init__(self, max_line_chars: int = MAX_TEXT_LINE_CHARS) -> None:
+        self.max_line_chars = max(1, max_line_chars)
+        self.current_line_chars = 0
+        self.artificial_breaks = 0
+        self.segments: list[TextSegment] = []
+
+    def append(self, text: str, tag: str = "") -> None:
+        tags = (tag,) if tag else ()
+        position = 0
+        while position < len(text):
+            capacity = self.max_line_chars - self.current_line_chars
+            if capacity == 0:
+                self._append_segment("\n", ())
+                self.current_line_chars = 0
+                self.artificial_breaks += 1
+                capacity = self.max_line_chars
+
+            chunk = text[position : position + capacity]
+            self._append_segment(chunk, tags)
+            position += len(chunk)
+            self.current_line_chars += len(chunk)
+
+    def finish_record(self) -> RenderedRecord:
+        self._append_segment("\n\n", ())
+        return RenderedRecord(tuple(self.segments), self.artificial_breaks + 2)
+
+    def _append_segment(self, text: str, tags: tuple[str, ...]) -> None:
+        if not text:
+            return
+        if self.segments and self.segments[-1].tags == tags:
+            previous = self.segments[-1]
+            self.segments[-1] = TextSegment(previous.text + text, tags)
+            return
+        self.segments.append(TextSegment(text, tags))
+
+
+def unwrap_console_copy(text: str) -> str:
+    """Remove visual line breaks while preserving blank record separators."""
+    record_separator = "\0"
+    return text.replace("\n\n", record_separator).replace("\n", "").replace(record_separator, "\n\n")
+
+
+def mouse_wheel_scroll_units(delta: int, button_number: int | None = None) -> int:
+    """Normalize Windows/macOS wheel deltas and X11 wheel buttons."""
+    if button_number == 4:
+        return -2
+    if button_number == 5:
+        return 2
+    if not delta:
+        return 0
+    direction = -1 if delta > 0 else 1
+    magnitude = max(2, abs(delta) // 120 * 2)
+    return direction * magnitude
 
 
 def current_timestamp() -> str:
@@ -413,10 +563,9 @@ class SqlLogParser:
         return any(pattern.search(line) for pattern in DIRECT_PRINT_PATTERNS)
 
     def put_event(self, event: tuple[str, str]) -> None:
-        try:
-            self.event_queue.put_nowait(event)
-        except queue.Full:
-            pass
+        # The tailed file is the durable source. Backpressure lets the reader
+        # catch up after bursts without silently dropping parsed records.
+        self.event_queue.put(event)
 
 
 class TailReader(threading.Thread):
@@ -445,10 +594,12 @@ class TailReader(threading.Thread):
             self.enqueue(f"[读取日志失败] {exc}")
 
     def enqueue(self, line: str) -> None:
-        try:
-            self.line_queue.put_nowait(line)
-        except queue.Full:
-            pass
+        while not self.stop_event.is_set():
+            try:
+                self.line_queue.put(line, timeout=QUEUE_PUT_TIMEOUT_SECONDS)
+                return
+            except queue.Full:
+                continue
 
 
 class Analyzer(threading.Thread):
@@ -491,19 +642,22 @@ class Analyzer(threading.Thread):
 
 
 class ThemedScrollbar(tk.Canvas):
-    def __init__(self, parent: tk.Widget, command) -> None:
-        super().__init__(parent, width=14, highlightthickness=0, borderwidth=0)
+    def __init__(self, parent: tk.Widget, command, orient: str = "vertical") -> None:
+        options = {"width": 14} if orient == "vertical" else {"height": 14}
+        super().__init__(parent, highlightthickness=0, borderwidth=0, **options)
         self.command = command
+        self.orient = orient
         self.first = 0.0
         self.last = 1.0
-        self.drag_start_y: int | None = None
+        self.drag_start_position: int | None = None
         self.drag_start_first = 0.0
         self.track_color = "#161b22"
         self.thumb_color = "#30363d"
         self.thumb_hover_color = "#484f58"
         self.is_hovering = False
+        self.redraw_pending = False
 
-        self.bind("<Configure>", lambda _event: self.redraw())
+        self.bind("<Configure>", lambda _event: self.schedule_redraw())
         self.bind("<Button-1>", self.on_button_press)
         self.bind("<B1-Motion>", self.on_drag)
         self.bind("<ButtonRelease-1>", self.on_button_release)
@@ -515,68 +669,91 @@ class ThemedScrollbar(tk.Canvas):
         self.thumb_color = thumb_color
         self.thumb_hover_color = thumb_hover_color
         self.configure(bg=track_color)
-        self.redraw()
+        self.schedule_redraw()
 
     def set(self, first: str, last: str) -> None:
         self.first = max(0.0, min(1.0, float(first)))
         self.last = max(self.first, min(1.0, float(last)))
-        self.redraw()
+        self.schedule_redraw()
+
+    def schedule_redraw(self) -> None:
+        if self.redraw_pending:
+            return
+        self.redraw_pending = True
+        self.after_idle(self.redraw)
 
     def redraw(self) -> None:
+        self.redraw_pending = False
         self.delete("thumb")
-        height = max(1, self.winfo_height())
-        width = max(1, self.winfo_width())
-        thumb_top = int(self.first * height)
-        thumb_bottom = int(self.last * height)
-        if thumb_bottom - thumb_top < 28:
-            thumb_bottom = min(height, thumb_top + 28)
+        length = self.track_length()
+        cross_length = self.cross_length()
+        thumb_start = int(self.first * length)
+        thumb_end = int(self.last * length)
+        if thumb_end - thumb_start < 28:
+            thumb_end = min(length, thumb_start + 28)
         color = self.thumb_hover_color if self.is_hovering else self.thumb_color
-        self.create_rectangle(
-            3,
-            thumb_top + 2,
-            width - 3,
-            max(thumb_top + 3, thumb_bottom - 2),
-            fill=color,
-            outline=color,
-            tags="thumb",
-        )
+        if self.orient == "vertical":
+            coordinates = (
+                3,
+                thumb_start + 2,
+                cross_length - 3,
+                max(thumb_start + 3, thumb_end - 2),
+            )
+        else:
+            coordinates = (
+                thumb_start + 2,
+                3,
+                max(thumb_start + 3, thumb_end - 2),
+                cross_length - 3,
+            )
+        self.create_rectangle(*coordinates, fill=color, outline=color, tags="thumb")
 
     def on_button_press(self, event: tk.Event) -> None:
-        self.drag_start_y = event.y
+        position = self.pointer_position(event)
+        self.drag_start_position = position
         self.drag_start_first = self.first
-        top, bottom = self.thumb_bounds()
-        if event.y < top or event.y > bottom:
-            self.scroll_to_pointer(event.y)
+        start, end = self.thumb_bounds()
+        if position < start or position > end:
+            self.scroll_to_pointer(position)
 
     def on_drag(self, event: tk.Event) -> None:
-        if self.drag_start_y is None:
+        if self.drag_start_position is None:
             return
-        height = max(1, self.winfo_height())
+        length = self.track_length()
         view_size = max(0.01, self.last - self.first)
-        delta = (event.y - self.drag_start_y) / height
+        delta = (self.pointer_position(event) - self.drag_start_position) / length
         target = max(0.0, min(1.0 - view_size, self.drag_start_first + delta))
         self.command("moveto", target)
 
     def on_button_release(self, _event: tk.Event) -> None:
-        self.drag_start_y = None
+        self.drag_start_position = None
 
     def on_enter(self, _event: tk.Event) -> None:
         self.is_hovering = True
-        self.redraw()
+        self.schedule_redraw()
 
     def on_leave(self, _event: tk.Event) -> None:
         self.is_hovering = False
-        self.redraw()
+        self.schedule_redraw()
 
-    def scroll_to_pointer(self, y: int) -> None:
-        height = max(1, self.winfo_height())
+    def scroll_to_pointer(self, position: int) -> None:
+        length = self.track_length()
         view_size = max(0.01, self.last - self.first)
-        target = max(0.0, min(1.0 - view_size, (y / height) - (view_size / 2)))
+        target = max(0.0, min(1.0 - view_size, (position / length) - (view_size / 2)))
         self.command("moveto", target)
 
     def thumb_bounds(self) -> tuple[int, int]:
-        height = max(1, self.winfo_height())
-        return int(self.first * height), int(self.last * height)
+        length = self.track_length()
+        return int(self.first * length), int(self.last * length)
+
+    def pointer_position(self, event: tk.Event) -> int:
+        return event.y if self.orient == "vertical" else event.x
+
+    def track_length(self) -> int:
+        return max(1, self.winfo_height() if self.orient == "vertical" else self.winfo_width())
+
+    def cross_length(self) -> int:
+        return max(1, self.winfo_width() if self.orient == "vertical" else self.winfo_height())
 
 
 class SQLMonitorApp(tk.Tk):
@@ -600,12 +777,20 @@ class SQLMonitorApp(tk.Tk):
         self.analyzer: Analyzer | None = None
         self.line_queue: queue.Queue[str] | None = None
         self.event_queue: queue.Queue[tuple[str, str]] | None = None
+        self.output_buffer = ConsoleOutputBuffer()
         self.log_count = 0
         self.auto_scroll = True
+        self.scroll_to_end_pending = False
         self.listening = False
         self.status_frame_index = 0
         self.status_animation_job: str | None = None
         self.search_entry: tk.Entry | None = None
+        self.search_scan_job: str | None = None
+        self.search_refresh_job: str | None = None
+        self.search_scan_generation = 0
+        self.search_scan_ranges: deque[tuple[str, str]] = deque()
+        self.search_match_count = 0
+        self.search_focus_pending = False
         self.theme_widgets: list[tk.Widget] = []
         self.button_widgets: list[tk.Label] = []
         self.entry_widgets: list[tk.Entry] = []
@@ -708,8 +893,10 @@ class SQLMonitorApp(tk.Tk):
 
         text = tk.Text(
             frame,
-            wrap="word",
+            wrap="none",
             undo=False,
+            autoseparators=False,
+            maxundo=0,
             font=self.console_font(),
             relief="solid",
             borderwidth=1,
@@ -717,12 +904,14 @@ class SQLMonitorApp(tk.Tk):
             padx=8,
             pady=6,
         )
-        scrollbar = ThemedScrollbar(frame, command=text.yview)
+        scrollbar = ThemedScrollbar(frame, command=text.yview, orient="vertical")
+        horizontal_scrollbar = ThemedScrollbar(frame, command=text.xview, orient="horizontal")
         self.sql_scrollbar = scrollbar
-        text.configure(yscrollcommand=self.on_sql_scroll)
+        text.configure(yscrollcommand=self.on_sql_scroll, xscrollcommand=horizontal_scrollbar.set)
         text.grid(row=0, column=0, sticky="nsew")
         scrollbar.grid(row=0, column=1, sticky="ns")
-        self.theme_widgets.extend([text, scrollbar])
+        horizontal_scrollbar.grid(row=1, column=0, sticky="ew")
+        self.theme_widgets.extend([text, scrollbar, horizontal_scrollbar])
         text.bind("<MouseWheel>", self.on_sql_mouse_wheel)
         text.bind("<Button-4>", self.on_sql_mouse_wheel)
         text.bind("<Button-5>", self.on_sql_mouse_wheel)
@@ -731,16 +920,12 @@ class SQLMonitorApp(tk.Tk):
         return text
 
     def on_sql_mouse_wheel(self, event: tk.Event) -> str:
-        if getattr(event, "num", None) == 4:
-            self.sql_text.yview_scroll(-2, "units")
-        elif getattr(event, "num", None) == 5:
-            self.sql_text.yview_scroll(2, "units")
-        else:
-            delta = getattr(event, "delta", 0)
-            if delta:
-                step = -1 if delta > 0 else 1
-                units = max(2, abs(delta) // 120 * 2)
-                self.sql_text.yview_scroll(step * units, "units")
+        units = mouse_wheel_scroll_units(
+            int(getattr(event, "delta", 0)),
+            getattr(event, "num", None),
+        )
+        if units:
+            self.sql_text.yview_scroll(units, "units")
         self.after_idle(self.refresh_auto_scroll)
         return "break"
 
@@ -844,6 +1029,7 @@ class SQLMonitorApp(tk.Tk):
 
     def create_output_menu(self) -> None:
         self.output_menu_popup: tk.Toplevel | None = None
+        self.sql_text.bind("<<Copy>>", self.copy_output_selection)
         self.sql_text.bind("<Button-3>", self.show_output_menu)
         self.sql_text.bind("<Button-2>", self.show_output_menu)
         self.sql_text.bind("<Control-Button-1>", self.show_output_menu)
@@ -917,9 +1103,18 @@ class SQLMonitorApp(tk.Tk):
 
         if content:
             self.clipboard_clear()
-            self.clipboard_append(content)
+            self.clipboard_append(unwrap_console_copy(content))
 
         self.close_output_menu()
+        return "break"
+
+    def copy_output_selection(self, _event: tk.Event | None = None) -> str:
+        try:
+            content = self.sql_text.get("sel.first", "sel.last")
+        except tk.TclError:
+            return "break"
+        self.clipboard_clear()
+        self.clipboard_append(unwrap_console_copy(content))
         return "break"
 
     def clear_output_from_menu(self) -> str:
@@ -953,6 +1148,7 @@ class SQLMonitorApp(tk.Tk):
 
     def clear_sql_output(self) -> None:
         self.sql_text.delete("1.0", "end")
+        self.output_buffer.reset()
         self.log_count = 0
         self.clear_search_highlight()
 
@@ -1012,75 +1208,116 @@ class SQLMonitorApp(tk.Tk):
         self.status_var.set(status)
 
     def poll_events(self) -> None:
+        events: list[tuple[str, str]] = []
         if self.event_queue:
-            while True:
+            deadline = time.perf_counter() + UI_DRAIN_BUDGET_SECONDS
+            character_count = 0
+            while len(events) < UI_BATCH_MAX_EVENTS:
                 try:
                     event_type, text = self.event_queue.get_nowait()
                 except queue.Empty:
                     break
-                if event_type == "sql":
-                    self.append_sql(text)
-                elif event_type == "direct":
-                    self.append_direct_log(text)
+                if event_type in {"sql", "direct"}:
+                    events.append((event_type, text))
+                    character_count += len(text)
                 self.event_queue.task_done()
-        self.after(POLL_MS, self.poll_events)
+
+                if character_count >= UI_BATCH_MAX_CHARS or time.perf_counter() >= deadline:
+                    break
+
+        if events:
+            self.append_log_batch(events)
+
+        queue_has_more = bool(self.event_queue and not self.event_queue.empty())
+        self.after(ACTIVE_POLL_MS if queue_has_more else POLL_MS, self.poll_events)
 
     def append_sql(self, sql: str) -> None:
-        should_follow = self.auto_scroll or self.is_sql_scrolled_to_bottom()
-        self.log_count += 1
-        self.insert_sql_record(sql)
-        self.trim_sql_output()
-        if self.search_var.get():
-            self.highlight_search(focus_first=False)
-        if should_follow:
-            self.sql_text.see("end")
-            self.auto_scroll = True
+        self.append_log_batch([("sql", sql)])
 
     def append_direct_log(self, text: str) -> None:
+        self.append_log_batch([("direct", text)])
+
+    def append_log_batch(self, events: list[tuple[str, str]]) -> None:
+        if not events:
+            return
+
         should_follow = self.auto_scroll or self.is_sql_scrolled_to_bottom()
-        self.log_count += 1
-        self.insert_direct_record(text)
-        self.trim_sql_output()
-        if self.search_var.get():
-            self.highlight_search(focus_first=False)
+        batch = self.output_buffer.prepare(events, self.get_max_log_count(), self.render_output_record)
+        if batch.trim_existing_lines:
+            first_remaining_line = batch.trim_existing_lines + 1
+            self.sql_text.delete("1.0", f"{first_remaining_line}.0")
+            if self.search_var.get():
+                self.schedule_search_refresh()
+
+        insert_start = self.sql_text.index("end-1c")
+        self.insert_text_segments(batch.segments)
+        insert_end = self.sql_text.index("end-1c")
+        self.log_count = batch.displayed_records
+
+        if self.search_var.get() and insert_start != insert_end:
+            self.schedule_search_range(insert_start, insert_end)
         if should_follow:
-            self.sql_text.see("end")
-            self.auto_scroll = True
+            self.request_scroll_to_end()
 
-    def insert_direct_record(self, text: str) -> None:
+    def insert_text_segments(self, segments: tuple[TextSegment, ...]) -> None:
+        if not segments:
+            return
+        arguments: list[object] = []
+        for segment in segments:
+            arguments.extend((segment.text, segment.tags))
+        self.sql_text.insert("end", arguments[0], *arguments[1:])
+
+    def render_output_record(self, event: tuple[str, str]) -> RenderedRecord:
+        event_type, text = event
+        if event_type == "direct":
+            return self.render_direct_record(text)
+        return self.render_sql_record(text)
+
+    def render_direct_record(self, text: str) -> RenderedRecord:
+        builder = BoundedTextBuilder()
         match = TIMESTAMP_RE.match(text)
         if not match:
-            self.sql_text.insert("end", text, ("direct_print",))
-            self.sql_text.insert("end", "\n\n")
-            return
+            builder.append(text, "direct_print")
+            return builder.finish_record()
 
         timestamp = match.group("timestamp")
         body = match.group("body")
-        self.sql_text.insert("end", timestamp, ("timestamp",))
-        self.sql_text.insert("end", " ")
-        self.sql_text.insert("end", body, ("direct_print",))
-        self.sql_text.insert("end", "\n\n")
+        builder.append(timestamp, "timestamp")
+        builder.append(" ")
+        builder.append(body, "direct_print")
+        return builder.finish_record()
 
-    def insert_sql_record(self, text: str) -> None:
+    def render_sql_record(self, text: str) -> RenderedRecord:
+        builder = BoundedTextBuilder()
         match = TIMESTAMP_RE.match(text)
         if not match:
-            self.insert_sql_body(text)
-            self.sql_text.insert("end", "\n\n")
-            return
+            self.append_sql_segments(builder, text)
+            return builder.finish_record()
 
         timestamp = match.group("timestamp")
         body = match.group("body")
-        self.sql_text.insert("end", timestamp, ("timestamp",))
-        self.sql_text.insert("end", " ")
-        self.insert_sql_body(body)
-        self.sql_text.insert("end", "\n\n")
+        builder.append(timestamp, "timestamp")
+        builder.append(" ")
+        self.append_sql_segments(builder, body)
+        return builder.finish_record()
 
-    def insert_sql_body(self, sql: str) -> None:
+    def append_sql_segments(self, builder: BoundedTextBuilder, sql: str) -> None:
         for segment, tag in self.tokenize_sql(sql):
-            if tag:
-                self.sql_text.insert("end", segment, (tag,))
-            else:
-                self.sql_text.insert("end", segment)
+            builder.append(segment, tag)
+
+    def request_scroll_to_end(self) -> None:
+        if self.scroll_to_end_pending:
+            return
+        self.scroll_to_end_pending = True
+        self.after_idle(self.scroll_to_end)
+
+    def scroll_to_end(self) -> None:
+        self.scroll_to_end_pending = False
+        try:
+            self.sql_text.yview_moveto(1.0)
+            self.auto_scroll = True
+        except tk.TclError:
+            pass
 
     def tokenize_sql(self, sql: str):
         index = 0
@@ -1174,15 +1411,10 @@ class SQLMonitorApp(tk.Tk):
             index += 1
 
     def trim_sql_output(self) -> None:
-        limit = self.get_max_log_count()
-        while self.log_count > limit:
-            next_record = self.sql_text.search(r"\n\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s", "2.0", stopindex="end", regexp=True)
-            if not next_record:
-                self.sql_text.delete("1.0", "end")
-                self.log_count = 0
-                return
-            self.sql_text.delete("1.0", f"{next_record}+1c")
-            self.log_count -= 1
+        _trim_records, trim_lines = self.output_buffer.trim_to_limit(self.get_max_log_count())
+        if trim_lines:
+            self.sql_text.delete("1.0", f"{trim_lines + 1}.0")
+        self.log_count = self.output_buffer.displayed_records
 
     def get_max_log_count(self) -> int:
         try:
@@ -1239,46 +1471,177 @@ class SQLMonitorApp(tk.Tk):
         self.search_var.set("")
 
     def clear_search_highlight(self) -> None:
+        self.cancel_search_scan()
+        self.cancel_search_refresh()
         self.sql_text.tag_remove("search_match", "1.0", "end")
         self.sql_text.tag_remove("search_current", "1.0", "end")
 
     def highlight_search(self, focus_first: bool = True) -> None:
+        self.cancel_search_scan()
+        self.cancel_search_refresh()
         keyword = self.search_var.get()
-        self.clear_search_highlight()
+        self.sql_text.tag_remove("search_match", "1.0", "end")
+        self.sql_text.tag_remove("search_current", "1.0", "end")
+        self.search_match_count = 0
         if not keyword:
             return
 
-        start = "1.0"
-        first_match = ""
-        while True:
-            start = self.sql_text.search(keyword, start, stopindex="end", nocase=True)
-            if not start:
-                break
-            end = f"{start}+{len(keyword)}c"
-            self.sql_text.tag_add("search_match", start, end)
-            if not first_match:
-                first_match = start
-            start = end
+        self.search_focus_pending = focus_first
+        generation = self.search_scan_generation
+        document_end = self.sql_text.index("end")
+        viewport_start = self.sql_text.index("@0,0 linestart")
+        viewport_bottom = max(0, self.sql_text.winfo_height() - 1)
+        viewport_stop = self.sql_text.index(f"@0,{viewport_bottom} +1 lines linestart")
+        if self.sql_text.compare(viewport_stop, ">", document_end):
+            viewport_stop = document_end
 
-        if first_match:
-            current_end = f"{first_match}+{len(keyword)}c"
-            self.sql_text.tag_add("search_current", first_match, current_end)
-            if focus_first:
-                self.sql_text.see(first_match)
-                self.auto_scroll = self.is_sql_scrolled_to_bottom()
+        # Editors prioritize visible feedback, then search forward and wrap.
+        self.enqueue_search_range(viewport_start, viewport_stop)
+        self.enqueue_search_range(viewport_stop, document_end)
+        self.enqueue_search_range("1.0", viewport_start)
+        self.search_scan_job = self.after_idle(lambda: self.scan_search_chunk(generation))
+
+    def cancel_search_scan(self) -> None:
+        self.search_scan_generation += 1
+        if self.search_scan_job:
+            try:
+                self.after_cancel(self.search_scan_job)
+            except tk.TclError:
+                pass
+        self.search_scan_job = None
+        self.search_scan_ranges.clear()
+        self.search_focus_pending = False
+
+    def cancel_search_refresh(self) -> None:
+        if self.search_refresh_job:
+            try:
+                self.after_cancel(self.search_refresh_job)
+            except tk.TclError:
+                pass
+        self.search_refresh_job = None
+
+    def schedule_search_refresh(self) -> None:
+        self.cancel_search_refresh()
+        self.search_refresh_job = self.after(
+            SEARCH_REFRESH_DELAY_MS,
+            self.refresh_search_after_output,
+        )
+
+    def refresh_search_after_output(self) -> None:
+        self.search_refresh_job = None
+        if self.search_var.get():
+            self.highlight_search(focus_first=False)
+
+    def enqueue_search_range(self, start: str, stop: str) -> None:
+        start = self.sql_text.index(start)
+        stop = self.sql_text.index(stop)
+        if self.sql_text.compare(start, ">=", stop):
+            return
+        if self.search_scan_ranges:
+            previous_start, previous_stop = self.search_scan_ranges[-1]
+            if self.sql_text.compare(previous_stop, "==", start):
+                self.search_scan_ranges[-1] = (previous_start, stop)
+                return
+        self.search_scan_ranges.append((start, stop))
+
+    def schedule_search_range(self, start: str, stop: str) -> None:
+        if not self.search_var.get() or self.search_match_count >= SEARCH_HIGHLIGHT_LIMIT:
+            return
+        self.enqueue_search_range(start, stop)
+        if self.search_scan_job is None and self.search_scan_ranges:
+            generation = self.search_scan_generation
+            self.search_scan_job = self.after_idle(lambda: self.scan_search_chunk(generation))
+
+    def scan_search_chunk(self, generation: int) -> None:
+        self.search_scan_job = None
+        if generation != self.search_scan_generation or not self.search_var.get():
+            return
+
+        while self.search_scan_ranges:
+            start, range_stop = self.search_scan_ranges.popleft()
+            document_end = self.sql_text.index("end")
+            if self.sql_text.compare(start, ">", document_end):
+                continue
+            if self.sql_text.compare(range_stop, ">", document_end):
+                range_stop = document_end
+            if self.sql_text.compare(start, ">=", range_stop):
+                continue
+            break
+        else:
+            return
+
+        chunk_stop = self.sql_text.index(f"{start}+{SEARCH_BATCH_LINES} lines")
+        if self.sql_text.compare(chunk_stop, ">", range_stop):
+            chunk_stop = range_stop
+
+        remaining = SEARCH_HIGHLIGHT_LIMIT - self.search_match_count
+        first_match, next_start, added = self.add_search_matches(
+            start,
+            chunk_stop,
+            min(SEARCH_BATCH_MAX_MATCHES, remaining),
+        )
+        self.search_match_count += added
+        self.ensure_current_search_match(first_match)
+
+        if self.search_match_count >= SEARCH_HIGHLIGHT_LIMIT:
+            self.search_scan_ranges.clear()
+            return
+        if next_start and self.sql_text.compare(next_start, "<", chunk_stop):
+            self.search_scan_ranges.appendleft((next_start, range_stop))
+        elif self.sql_text.compare(chunk_stop, "<", range_stop):
+            self.search_scan_ranges.appendleft((chunk_stop, range_stop))
+
+        if not self.search_scan_ranges:
+            return
+        self.search_scan_job = self.after(
+            ACTIVE_POLL_MS,
+            lambda: self.scan_search_chunk(generation),
+        )
+
+    def ensure_current_search_match(self, first_match: str) -> None:
+        if not first_match or self.sql_text.tag_ranges("search_current"):
+            return
+        keyword = self.search_var.get()
+        self.sql_text.tag_add("search_current", first_match, f"{first_match}+{len(keyword)}c")
+        if self.search_focus_pending:
+            self.sql_text.see(first_match)
+            self.auto_scroll = self.is_sql_scrolled_to_bottom()
+            self.search_focus_pending = False
+
+    def add_search_matches(self, start: str, stop: str, limit: int) -> tuple[str, str, int]:
+        keyword = self.search_var.get()
+        if not keyword or limit <= 0:
+            return "", start, 0
+
+        first_match = ""
+        added = 0
+        while added < limit:
+            match = self.sql_text.search(keyword, start, stopindex=stop, nocase=True)
+            if not match:
+                return first_match, "", added
+            end = f"{match}+{len(keyword)}c"
+            self.sql_text.tag_add("search_match", match, end)
+            if not first_match:
+                first_match = match
+            start = end
+            added += 1
+        return first_match, self.sql_text.index(start), added
 
     def focus_next_match(self) -> None:
-        keyword = self.search_var.get()
-        if not keyword:
+        ranges = self.sql_text.tag_ranges("search_match")
+        if not ranges:
             return
         current_ranges = self.sql_text.tag_ranges("search_current")
-        start = current_ranges[1] if current_ranges else "insert"
-        next_match = self.sql_text.search(keyword, start, stopindex="end", nocase=True)
-        if not next_match:
-            next_match = self.sql_text.search(keyword, "1.0", stopindex="end", nocase=True)
-        if not next_match:
-            return
+        current_start = current_ranges[0] if current_ranges else None
+        starts = list(ranges[0::2])
+        next_match = starts[0]
+        if current_start is not None:
+            for candidate in starts:
+                if self.sql_text.compare(candidate, ">", current_start):
+                    next_match = candidate
+                    break
         self.sql_text.tag_remove("search_current", "1.0", "end")
+        keyword = self.search_var.get()
         self.sql_text.tag_add("search_current", next_match, f"{next_match}+{len(keyword)}c")
         self.sql_text.see(next_match)
         self.auto_scroll = self.is_sql_scrolled_to_bottom()
